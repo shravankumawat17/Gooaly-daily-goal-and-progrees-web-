@@ -1,0 +1,9 @@
+{
+  "name": "gooaly",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first personal progress app",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
