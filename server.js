@@ -1,5 +1,4 @@
 const fs = require("node:fs/promises");
-const fsSync = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 
@@ -7,25 +6,6 @@ const rootDir = __dirname;
 const dataDir = path.join(rootDir, "data");
 const stateFile = path.join(dataDir, "gooaly-state.json");
 const port = Number(process.env.PORT || 4174);
-
-// Load .env file into process.env (simple key=value parser, no dependency needed)
-(function loadEnv() {
-  const envPath = path.join(rootDir, ".env");
-  if (!fsSync.existsSync(envPath)) return;
-  const lines = fsSync.readFileSync(envPath, "utf8").split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx < 1) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    const val = trimmed.slice(eqIdx + 1).trim();
-    if (!process.env[key]) process.env[key] = val;
-  }
-})();
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 
 const contentTypes = {
   ".html": "text/html; charset=utf-8",
@@ -37,16 +17,6 @@ const contentTypes = {
 const server = http.createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`);
-
-    // Serve Supabase public config to the browser (no secrets here — anon key only)
-    if (url.pathname === "/config.js") {
-      response.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8" });
-      response.end(
-        `window.SUPABASE_URL = ${JSON.stringify(supabaseUrl)};\n` +
-        `window.SUPABASE_ANON_KEY = ${JSON.stringify(supabaseAnonKey)};\n`
-      );
-      return;
-    }
 
     if (url.pathname === "/api/state" && request.method === "GET") {
       return sendJson(response, 200, await readState());
@@ -104,6 +74,7 @@ function sanitizeState(input) {
       actual: clampMinutes(task.actual),
       status: task.status === "done" ? "done" : "todo",
       date: isDateKey(task.date) ? task.date : todayKey(),
+      originalDate: isDateKey(task.originalDate) ? task.originalDate : null,
       completedAt: task.completedAt ? String(task.completedAt).slice(0, 20) : null
     }))
   };

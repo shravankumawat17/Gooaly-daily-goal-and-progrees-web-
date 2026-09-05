@@ -9,11 +9,8 @@
   </head>
   <body>
     <div id="app"></div>
-    <!-- Supabase public credentials (served dynamically from server .env) -->
-    <script src="/api/config.js"></script>
-    <!-- Supabase JS SDK via CDN -->
-    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
-    <!-- App entry point -->
-    <script type="module" src="./src/app.js"></script>
+    <!-- App entry point. Not a module, so it also runs if this file is
+         opened directly; data still saves (browser backup + local file). -->
+    <script src="./src/app.js"></script>
   </body>
 </html>

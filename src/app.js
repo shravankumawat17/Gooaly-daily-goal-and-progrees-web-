@@ -1,30 +1,16 @@
-// ─── Supabase Client ─────────────────────────────────────────
-// Credentials are injected by server at /config.js (loaded before this module)
-let supabase;
-try {
-  if (!window.supabase || !window.supabase.createClient) {
-    throw new Error("Supabase SDK not loaded. Check your internet connection.");
-  }
-  if (!window.SUPABASE_URL || !window.SUPABASE_ANON_KEY) {
-    throw new Error("Supabase credentials missing. Check server config.");
-  }
-  supabase = window.supabase.createClient(
-    window.SUPABASE_URL,
-    window.SUPABASE_ANON_KEY
-  );
-} catch (initError) {
-  console.error("Supabase init failed:", initError);
-  document.addEventListener("DOMContentLoaded", () => {
-    const app = document.querySelector("#app");
-    if (app) {
-      app.innerHTML = `<div class="auth-loading" style="color:var(--red,#c00);flex-direction:column;gap:8px;">
-        <div style="font-weight:700;">Failed to initialize</div>
-        <div>${initError.message}</div>
-        <button onclick="location.reload()" style="margin-top:12px;padding:8px 20px;cursor:pointer;">Retry</button>
-      </div>`;
-    }
-  });
-}
+// ─── Local storage backend ───────────────────────────────────
+// This app is fully local. There is no cloud, no database, and no
+// accounts. Task data is saved two ways, so it survives a refresh
+// no matter how the app is opened:
+//   1) Primary: data/gooaly-state.json on this computer, written by
+//      the local server (server.js) at /api/state — only available
+//      when you run `node server.js`.
+//   2) Backup: the browser's own localStorage, which always works
+//      even if the server isn't running.
+
+const API_STATE = "/api/state";
+const STORAGE_KEY = "gooaly-state";
+let usingServer = false; // becomes true once the local server responds
 
 // ─── Utilities ───────────────────────────────────────────────
 function getTodayKey() {
@@ -37,31 +23,34 @@ function getTodayKey() {
 }
 const todayKey = getTodayKey();
 
-// Map a Supabase DB row (snake_case) to the frontend task shape (camelCase)
-function rowToTask(row) {
+// Normalize a stored task into the shape the UI expects.
+function normalizeTask(task) {
   return {
-    id: row.id,
-    title: row.title,
-    note: row.note || "No note",
-    category: row.category,
-    priority: row.priority,
-    planned: row.planned,
-    actual: row.actual,
-    status: row.status,
-    date: row.date,
-    originalDate: row.original_date || null,
-    completedAt: row.completed_at || null
+    id: task.id,
+    title: task.title,
+    note: task.note || "No note",
+    category: task.category,
+    priority: task.priority,
+    planned: task.planned,
+    actual: task.actual,
+    status: task.status,
+    date: task.date,
+    originalDate: task.originalDate || null,
+    completedAt: task.completedAt || null
   };
+}
+
+// Generate a unique local id for a new task.
+function newId() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return `t${Date.now()}${Math.floor(Math.random() * 1000)}`;
 }
 
 // ─── App State ───────────────────────────────────────────────
 const state = {
-  // Auth
-  user: null,
-  authLoading: true,   // true while checking session on startup
-  authView: "login",   // "login" | "register" | "reset"
-  authError: null,
-  authSuccess: null,
+  loading: true,       // true while the first load from disk is in flight
 
   // App
   sidebarOpen: false,
@@ -78,7 +67,7 @@ const state = {
     running: false,
     interval: null
   },
-  storage: "saved",
+  storage: "saving",
   tasks: []
 };
 
@@ -88,20 +77,13 @@ function render() {
   if (!app) return;  // DOM not ready yet
 
   try {
-    // ── Loading state: show spinner while Supabase resolves session ──
-    if (state.authLoading) {
-      app.innerHTML = `<div class="auth-loading">Verifying session…</div>`;
+    // ── Loading state: show spinner while data loads from disk ──
+    if (state.loading) {
+      app.innerHTML = `<div class="auth-loading">Loading…</div>`;
       return;
     }
 
-    // ── Unauthenticated: show auth screens ──
-    if (!state.user) {
-      app.innerHTML = renderAuthScreen();
-      bindAuthEvents();
-      return;
-    }
-
-    // ── Authenticated: render the full app shell ──
+    // ── Render the full app shell ──
     let shell = document.querySelector(".app-shell");
     if (!shell) {
       app.innerHTML = `
@@ -149,187 +131,6 @@ function render() {
   }
 }
 
-// ─── Auth UI ─────────────────────────────────────────────────
-
-function renderAuthScreen() {
-  if (state.authView === "register") return renderRegisterScreen();
-  if (state.authView === "reset")    return renderResetScreen();
-  return renderLoginScreen();
-}
-
-function renderAuthBrand() {
-  return `
-    <div class="auth-brand">
-      <div class="auth-brand-mark">G</div>
-      <div class="auth-brand-title">Gooaly</div>
-    </div>
-  `;
-}
-
-function renderAuthError() {
-  if (!state.authError) return "";
-  return `<div class="auth-error">${escapeHtml(state.authError)}</div>`;
-}
-
-function renderAuthSuccess() {
-  if (!state.authSuccess) return "";
-  return `<div class="auth-success">${escapeHtml(state.authSuccess)}</div>`;
-}
-
-function renderLoginScreen() {
-  return `
-    <div class="auth-shell">
-      <div class="auth-card">
-        ${renderAuthBrand()}
-        <h1 class="auth-title">Sign in</h1>
-        <p class="auth-subtitle">Access your private progress workspace.</p>
-        ${renderAuthError()}
-        ${renderAuthSuccess()}
-        <form class="auth-form" id="auth-login-form" novalidate>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-email">Email</label>
-            <input class="auth-input" id="auth-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com" />
-          </div>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-password">Password</label>
-            <input class="auth-input" id="auth-password" name="password" type="password" autocomplete="current-password" required placeholder="••••••••" />
-          </div>
-          <button class="button primary auth-submit" type="submit">Sign in</button>
-        </form>
-        <div class="auth-links">
-          <button class="auth-link" data-auth-view="reset">Forgot password?</button>
-          <span class="auth-divider">·</span>
-          <button class="auth-link" data-auth-view="register">Create an account</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderRegisterScreen() {
-  return `
-    <div class="auth-shell">
-      <div class="auth-card">
-        ${renderAuthBrand()}
-        <h1 class="auth-title">Create account</h1>
-        <p class="auth-subtitle">Start tracking your progress privately.</p>
-        ${renderAuthError()}
-        ${renderAuthSuccess()}
-        <form class="auth-form" id="auth-register-form" novalidate>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-name">Full name</label>
-            <input class="auth-input" id="auth-name" name="full_name" type="text" autocomplete="name" required placeholder="Your name" />
-          </div>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-email">Email</label>
-            <input class="auth-input" id="auth-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com" />
-          </div>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-password">Password</label>
-            <input class="auth-input" id="auth-password" name="password" type="password" autocomplete="new-password" required placeholder="Min 6 characters" />
-          </div>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-confirm">Confirm password</label>
-            <input class="auth-input" id="auth-confirm" name="confirm" type="password" autocomplete="new-password" required placeholder="Repeat password" />
-          </div>
-          <button class="button primary auth-submit" type="submit">Create account</button>
-        </form>
-        <div class="auth-links">
-          <button class="auth-link" data-auth-view="login">Already have an account? Sign in</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function renderResetScreen() {
-  return `
-    <div class="auth-shell">
-      <div class="auth-card">
-        ${renderAuthBrand()}
-        <h1 class="auth-title">Reset password</h1>
-        <p class="auth-subtitle">Enter your email to receive a reset link.</p>
-        ${renderAuthError()}
-        ${renderAuthSuccess()}
-        <form class="auth-form" id="auth-reset-form" novalidate>
-          <div class="auth-field-group">
-            <label class="auth-label" for="auth-email">Email</label>
-            <input class="auth-input" id="auth-email" name="email" type="email" autocomplete="email" required placeholder="you@example.com" />
-          </div>
-          <button class="button primary auth-submit" type="submit">Send reset link</button>
-        </form>
-        <div class="auth-links">
-          <button class="auth-link" data-auth-view="login">Back to sign in</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-function bindAuthEvents() {
-  // Switch views (login / register / reset)
-  document.querySelectorAll("[data-auth-view]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      state.authView = btn.dataset.authView;
-      state.authError = null;
-      state.authSuccess = null;
-      render();
-    });
-  });
-
-  // Login
-  document.querySelector("#auth-login-form")?.addEventListener("submit", async e => {
-    e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const email = fd.get("email")?.trim();
-    const password = fd.get("password");
-    if (!email || !password) { state.authError = "Please fill in all fields."; render(); return; }
-    state.authError = null;
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) { state.authError = friendlyAuthError(error.message); render(); }
-  });
-
-  // Register
-  document.querySelector("#auth-register-form")?.addEventListener("submit", async e => {
-    e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const full_name = fd.get("full_name")?.trim();
-    const email    = fd.get("email")?.trim();
-    const password = fd.get("password");
-    const confirm  = fd.get("confirm");
-    if (!full_name || !email || !password || !confirm) { state.authError = "Please fill in all fields."; render(); return; }
-    if (password !== confirm) { state.authError = "Passwords do not match."; render(); return; }
-    if (password.length < 6)  { state.authError = "Password must be at least 6 characters."; render(); return; }
-    state.authError = null;
-    const { error } = await supabase.auth.signUp({ email, password, options: { data: { full_name } } });
-    if (error) { state.authError = friendlyAuthError(error.message); render(); }
-    else { state.authSuccess = "Account created! Check your email to confirm before signing in."; state.authView = "login"; render(); }
-  });
-
-  // Reset
-  document.querySelector("#auth-reset-form")?.addEventListener("submit", async e => {
-    e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const email = fd.get("email")?.trim();
-    if (!email) { state.authError = "Please enter your email address."; render(); return; }
-    state.authError = null;
-    const { error } = await supabase.auth.resetPasswordForEmail(email, {
-      redirectTo: `${location.origin}/`
-    });
-    if (error) { state.authError = friendlyAuthError(error.message); render(); }
-    else { state.authSuccess = "Reset link sent! Check your inbox."; render(); }
-  });
-}
-
-function friendlyAuthError(msg) {
-  if (!msg) return "An unexpected error occurred.";
-  if (/invalid login/i.test(msg)) return "Invalid email or password.";
-  if (/already registered/i.test(msg) || /already exists/i.test(msg)) return "An account with this email already exists.";
-  if (/invalid email/i.test(msg)) return "Please enter a valid email address.";
-  if (/network/i.test(msg)) return "Network error. Please check your connection.";
-  return msg;
-}
-
 
 function renderSidebar() {
   const nav = [
@@ -361,11 +162,10 @@ function renderSidebar() {
         <button class="button primary" data-quick-task>+ Add task</button>
       </div>
       <div style="margin-top:auto; padding-top:12px; border-top:1px solid var(--line);">
-        <div class="user-badge" style="margin-bottom:8px;">
-          <span>Signed in as</span>
-          <strong>${escapeHtml(state.user?.email || "")}</strong>
+        <div class="user-badge">
+          <span>${usingServer ? "Saved on this computer" : "Saved in this browser"}</span>
+          <strong>${usingServer ? "data/gooaly-state.json" : "run node server.js for a file"}</strong>
         </div>
-        <button class="button" style="width:100%;" data-logout>Sign out</button>
       </div>
     </aside>
   `;
@@ -399,7 +199,7 @@ function renderTopbar() {
         </div>
       </div>
       <div class="top-actions">
-        <span class="storage-status ${state.storage === "saved" ? "saved" : ""}" title="Storage status">${storageLabel()}</span>
+        <span class="storage-status ${storageIsSaved() ? "saved" : ""}" title="Storage status">${storageLabel()}</span>
         <div class="search-wrap">
           <span class="search-icon" aria-hidden="true"></span>
           <input class="search" data-search placeholder="Search tasks" value="${escapeHtml(state.search)}" />
@@ -948,16 +748,6 @@ function bindEvents() {
     render();
     setTimeout(() => document.querySelector('input[name="title"]')?.focus(), 0);
   });
-
-  document.querySelector("[data-logout]")?.addEventListener("click", async () => {
-    clearInterval(state.timer.interval);
-    await supabase.auth.signOut();
-    state.tasks = [];
-    state.timer.taskId = null;
-    state.timer.running = false;
-    state.timer.seconds = state.timer.duration;
-    state.view = "workspace";
-  });
 }
 
 function getTomorrowKey() {
@@ -966,10 +756,10 @@ function getTomorrowKey() {
   return toKey(tomorrow);
 }
 
-async function addTask(input) {
+function addTask(input) {
   const tabDate = state.workspaceTab === "upcoming" ? getTomorrowKey() : todayKey;
-  const row = {
-    user_id: state.user.id,
+  const task = {
+    id: newId(),
     title: String(input.title).trim(),
     note: String(input.note || "No note").trim(),
     category: input.category,
@@ -978,19 +768,18 @@ async function addTask(input) {
     actual: 0,
     status: "todo",
     date: tabDate,
-    completed_at: null
+    originalDate: null,
+    completedAt: null
   };
-  const { data, error } = await supabase.from("tasks").insert(row).select().single();
-  if (error) { console.error("addTask:", error); return; }
-  state.tasks.unshift(rowToTask(data));
+  state.tasks.unshift(task);
   state.workspaceTab = tabDate === todayKey ? "today" : state.workspaceTab;
-  updateStorageStatus();
   render();
+  persistState();
 }
 
-async function addTaskToDate(date, input) {
-  const row = {
-    user_id: state.user.id,
+function addTaskToDate(date, input) {
+  const task = {
+    id: newId(),
     title: String(input.title).trim(),
     note: String(input.note || "No note").trim(),
     category: input.category,
@@ -999,71 +788,62 @@ async function addTaskToDate(date, input) {
     actual: 0,
     status: "todo",
     date: date,
-    completed_at: null
+    originalDate: null,
+    completedAt: null
   };
-  const { data, error } = await supabase.from("tasks").insert(row).select().single();
-  if (error) { console.error("addTaskToDate:", error); return; }
-  state.tasks.unshift(rowToTask(data));
-  updateStorageStatus();
+  state.tasks.unshift(task);
   render();
+  persistState();
 }
 
-async function toggleTask(id) {
+function toggleTask(id) {
   const task = state.tasks.find(item => item.id === id);
   if (!task) return;
   const newStatus = task.status === "done" ? "todo" : "done";
-  const update = { status: newStatus, completed_at: null, date: task.date, original_date: task.originalDate || null };
   if (newStatus === "done") {
-    update.completed_at = nowTime();
+    task.completedAt = nowTime();
     if (task.date < todayKey) {
-      update.original_date = task.date;
-      update.date = todayKey;
+      task.originalDate = task.date;
+      task.date = todayKey;
     }
   } else {
+    task.completedAt = null;
     if (task.originalDate) {
-      update.date = task.originalDate;
-      update.original_date = null;
+      task.date = task.originalDate;
+      task.originalDate = null;
     }
   }
-  const { error } = await supabase.from("tasks").update(update).eq("id", id);
-  if (error) { console.error("toggleTask:", error); return; }
-  Object.assign(task, {
-    status: newStatus,
-    completedAt: update.completed_at,
-    date: update.date,
-    originalDate: update.original_date
-  });
+  task.status = newStatus;
   render();
+  persistState();
 }
 
-async function updateActualTime(id, value) {
+function updateActualTime(id, value) {
   const actual = Math.max(0, Math.round(Number(value) || 0));
-  const { error } = await supabase.from("tasks").update({ actual }).eq("id", id);
-  if (error) { console.error("updateActualTime:", error); return; }
   const task = state.tasks.find(item => item.id === id);
-  if (task) task.actual = actual;
+  if (!task) return;
+  task.actual = actual;
   render();
+  persistState();
 }
 
-async function deleteTask(id) {
-  const { error } = await supabase.from("tasks").delete().eq("id", id);
-  if (error) { console.error("deleteTask:", error); return; }
+function deleteTask(id) {
   state.tasks = state.tasks.filter(task => task.id !== id);
   render();
+  persistState();
 }
 
-async function finishTimerSession() {
+function finishTimerSession() {
   const task = state.tasks.find(item => item.id === state.timer.taskId);
   if (task) {
     const spent = Math.max(1, Math.round((state.timer.duration - state.timer.seconds) / 60));
-    const newActual = task.actual + spent;
-    const { error } = await supabase.from("tasks").update({ actual: newActual }).eq("id", task.id);
-    if (!error) task.actual = newActual;
+    task.actual = task.actual + spent;
   }
   state.timer.running = false;
   state.timer.seconds = state.timer.duration;
   startTicking();
   render();
+  if (task) persistState();
 }
 
 function startTicking() {
@@ -1174,25 +954,111 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
+function storageIsSaved() {
+  return state.storage === "file" || state.storage === "browser";
+}
+
 function storageLabel() {
-  return "Synced to cloud";
+  switch (state.storage) {
+    case "saving":  return "Saving…";
+    case "file":    return "Saved to file";
+    case "browser": return "Saved in browser";
+    case "error":   return "Not saved!";
+    default:        return "Saved";
+  }
 }
 
 function updateStorageStatus() {
   const badge = document.querySelector(".storage-status");
   if (!badge) return;
-  badge.textContent = "Synced";
-  badge.classList.add("saved");
+  badge.textContent = storageLabel();
+  badge.classList.toggle("saved", storageIsSaved());
 }
 
-// ─── Load user tasks from Supabase ───────────────────────────
-async function loadUserTasks() {
-  const { data, error } = await supabase
-    .from("tasks")
-    .select("*")
-    .order("created_at", { ascending: false });
-  if (error) { console.error("loadUserTasks:", error); return; }
-  state.tasks = (data || []).map(rowToTask);
+// ─── Local persistence ───────────────────────────────────────
+// Primary store: data/gooaly-state.json on disk, via the local
+// server (server.js). Backup store: the browser's localStorage, so
+// your data survives a refresh even when the server isn't running.
+
+function readLocalTasks() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    return Array.isArray(data?.tasks) ? data.tasks.map(normalizeTask) : null;
+  } catch (error) {
+    console.error("readLocalTasks:", error);
+    return null;
+  }
+}
+
+function writeLocalTasks() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ tasks: state.tasks }));
+    return true;
+  } catch (error) {
+    console.error("writeLocalTasks:", error);
+    return false;
+  }
+}
+
+async function loadTasks() {
+  // 1) Try the local server (the on-disk JSON file) first.
+  try {
+    const response = await fetch(API_STATE, { cache: "no-store" });
+    if (!response.ok) throw new Error(`Load failed (${response.status})`);
+    const data = await response.json();
+    const serverTasks = Array.isArray(data?.tasks) ? data.tasks.map(normalizeTask) : [];
+    usingServer = true;
+
+    // If the file is empty but the browser holds data (e.g. the app was
+    // used before the server was started), keep that data and write it
+    // back to the file so nothing is lost.
+    const localTasks = readLocalTasks();
+    if (serverTasks.length === 0 && localTasks && localTasks.length > 0) {
+      state.tasks = localTasks;
+      await persistState();
+      return;
+    }
+
+    state.tasks = serverTasks;
+    writeLocalTasks();          // keep a browser backup in sync
+    state.storage = "file";
+    return;
+  } catch (error) {
+    // 2) Server not reachable — fall back to the browser copy.
+    console.warn("Local server not reachable; using browser storage.", error);
+    usingServer = false;
+    const localTasks = readLocalTasks();
+    state.tasks = localTasks || [];
+    state.storage = "browser";
+  }
+}
+
+async function persistState() {
+  state.storage = "saving";
+  updateStorageStatus();
+
+  // Always write the browser copy first. This is what guarantees your
+  // data survives a refresh regardless of how the app is being served.
+  const savedLocal = writeLocalTasks();
+
+  // Best effort: also write to the on-disk file via the local server.
+  try {
+    const response = await fetch(API_STATE, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tasks: state.tasks })
+    });
+    if (!response.ok) throw new Error(`Save failed (${response.status})`);
+    usingServer = true;
+    state.storage = "file";
+  } catch (error) {
+    // Not fatal — the data is still safe in the browser backup.
+    usingServer = false;
+    state.storage = savedLocal ? "browser" : "error";
+  }
+  updateStorageStatus();
 }
 
 // ─── App Entry Point ─────────────────────────────────────────
@@ -1200,54 +1066,8 @@ async function loadUserTasks() {
 // Show the loading spinner immediately
 render();
 
-if (supabase) {
-  // Listen for future auth state changes (sign-in, sign-out, token refresh)
-  supabase.auth.onAuthStateChange(async (event, session) => {
-    try {
-      // Skip INITIAL_SESSION — we handle that explicitly below with getSession()
-      if (event === "INITIAL_SESSION") return;
-
-      state.user = session?.user ?? null;
-      state.authLoading = false;
-
-      if (state.user) {
-        await loadUserTasks();
-      } else {
-        state.tasks = [];
-        clearInterval(state.timer.interval);
-        state.timer.running = false;
-        state.timer.taskId = null;
-      }
-      render();
-    } catch (err) {
-      console.error("onAuthStateChange error:", err);
-      state.authLoading = false;
-      render();
-    }
-  });
-
-  // Explicitly check the existing session on page load
-  (async function initSession() {
-    try {
-      const { data, error } = await supabase.auth.getSession();
-      if (error) {
-        console.error("getSession error:", error);
-      }
-      state.user = data?.session?.user ?? null;
-      state.authLoading = false;
-
-      if (state.user) {
-        await loadUserTasks();
-      }
-    } catch (err) {
-      console.error("Session init error:", err);
-      state.authLoading = false;
-    }
-    render();
-  })();
-} else {
-  // Supabase failed to initialize — stop the loading spinner
-  state.authLoading = false;
-  state.authError = "Could not connect to authentication service.";
+(async function init() {
+  await loadTasks();
+  state.loading = false;
   render();
-}
+})();
